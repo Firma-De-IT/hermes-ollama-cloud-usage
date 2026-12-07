@@ -47,7 +47,8 @@ model names below are synthetic and do not belong to a real account.
   `auth.json`, or any other credential store itself, and never logs or returns
   the key to the Desktop renderer.
 - **Data written:** a small response cache under
-  `$HERMES_HOME/cache/ollama-cloud-usage/` (balance/usage payloads only; no
+  `$HERMES_HOME/cache/ollama-cloud-usage/` (balance, usage, and plan-tier
+  payloads only; the `/api/me` name and email are discarded before caching; no
   credentials). Cache filenames use a SHA-256 prefix of the key as a namespace,
   which is not reversible to the key.
 - **Shell commands:** `scripts/health_check.py` is a developer/CI helper and is

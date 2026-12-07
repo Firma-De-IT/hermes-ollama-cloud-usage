@@ -211,19 +211,36 @@ def _cached_fetch(
     ttl: float,
     force: bool,
     fetcher: Callable[[], dict[str, Any]],
+    transform: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
 ) -> tuple[dict[str, Any], float, bool]:
-    """Return ``(data, fetched_at, from_cache)``."""
+    """Return ``(data, fetched_at, from_cache)``.
+
+    ``transform`` is applied to every value before it enters the shared or disk
+    cache, and to values read back from an older cache file. It exists so the
+    optional ``/api/me`` response can be reduced to its plan tier instead of
+    persisting the account name and email it carries.
+    """
+
+    def shape(data: dict[str, Any]) -> dict[str, Any]:
+        if transform is None:
+            return data
+        try:
+            shaped = transform(data)
+        except Exception:
+            return data
+        return shaped if isinstance(shaped, dict) else data
+
     now = time.time()
     with _LOCK:
         rl_until = _RATE_LIMIT_UNTIL.get(cache_key, 0.0)
         entry = _MEM_CACHE.get(cache_key)
         if not force and entry is not None and now - entry[0] <= ttl:
-            return entry[1], entry[0], True
+            return shape(entry[1]), entry[0], True
         if force and entry is not None and now - _LAST_FORCE_AT.get(cache_key, 0.0) < MIN_FORCE_INTERVAL_SECONDS:
-            return entry[1], entry[0], True
+            return shape(entry[1]), entry[0], True
         if now < rl_until:
             if entry is not None:
-                return entry[1], entry[0], True
+                return shape(entry[1]), entry[0], True
             wait_s = max(1, int(rl_until - now))
             raise OllamaCloudError(
                 "rate_limited",
@@ -237,19 +254,22 @@ def _cached_fetch(
         if disk is not None:
             fetched_at = float(disk["fetched_at"])
             data = disk["data"]
+            shaped = shape(data)
+            if shaped != data:
+                _write_disk_cache(cache_file, {"fetched_at": fetched_at, "data": shaped})
             with _LOCK:
-                _MEM_CACHE[cache_key] = (fetched_at, data)
-            return data, fetched_at, True
+                _MEM_CACHE[cache_key] = (fetched_at, shaped)
+            return shaped, fetched_at, True
 
     try:
-        data = fetcher()
+        data = shape(fetcher())
     except OllamaCloudError as exc:
         if exc.code == "rate_limited":
             with _LOCK:
                 _RATE_LIMIT_UNTIL[cache_key] = time.time() + float(exc.retry_after or 30)
                 stale = _MEM_CACHE.get(cache_key)
             if stale is not None:
-                return stale[1], stale[0], True
+                return shape(stale[1]), stale[0], True
         raise
 
     fetched_at = time.time()
@@ -415,6 +435,14 @@ def normalize_usage(raw: dict[str, Any], range_name: str) -> dict[str, Any]:
     }
 
 
+def _plan_only(raw: dict[str, Any]) -> dict[str, Any]:
+    """Reduce ``/api/me`` to the plan tier; the response also carries PII."""
+    if not isinstance(raw, dict):
+        return {}
+    plan = raw.get("Plan") or raw.get("plan")
+    return {"Plan": plan} if plan else {}
+
+
 def fetch_summary(
     *,
     force: bool = False,
@@ -452,6 +480,7 @@ def fetch_summary(
             ttl=ME_TTL_SECONDS,
             force=False,
             fetcher=lambda: http_json("POST", "/api/me", api_key),
+            transform=_plan_only,
         )
     except OllamaCloudError as exc:
         _log.debug("ollama-cloud-usage: /api/me optional lookup skipped (%s)", exc.code)

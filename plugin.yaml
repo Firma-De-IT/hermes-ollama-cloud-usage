@@ -1,5 +1,5 @@
 name: ollama-cloud-usage
-version: 1.0.2
+version: 1.0.3
 description: "Ollama Cloud usage monitor for Hermes Desktop: full sidebar page + status bar pill showing plan allowance, remaining credits, reset countdown, hourly/daily spend chart, and per-model token & cost breakdown."
 author: "Hermes Agent"
 license: MIT

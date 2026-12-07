@@ -65,7 +65,7 @@ const CSS = `
   width: 28px;
   height: 4px;
   border-radius: 999px;
-  background: var(--ui-border);
+  background: var(--ui-stroke-secondary);
   overflow: hidden;
   flex-shrink: 0;
 }
@@ -107,7 +107,7 @@ const CSS = `
 }
 .ocu-card {
   background: var(--ui-bg-secondary);
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--ui-stroke-secondary);
   border-radius: 10px;
   padding: 16px 18px;
 }
@@ -156,11 +156,11 @@ const CSS = `
   letter-spacing: 0.04em;
   color: var(--ui-text-tertiary);
   padding: 8px 10px;
-  border-bottom: 1px solid var(--ui-border);
+  border-bottom: 1px solid var(--ui-stroke-secondary);
 }
 .ocu-table td {
   padding: 9px 10px;
-  border-bottom: 1px solid var(--ui-border);
+  border-bottom: 1px solid var(--ui-stroke-secondary);
   color: var(--ui-text-primary);
   vertical-align: middle;
 }
@@ -179,6 +179,7 @@ const CSS = `
 function fmtUsd(value) {
   const num = Number(value || 0);
   if (num === 0) return '$0.00';
+  if (num > 0 && num < 0.0001) return '< $0.0001';
   if (num < 0.01) return `$${num.toFixed(4)}`;
   return `$${num.toFixed(2)}`;
 }

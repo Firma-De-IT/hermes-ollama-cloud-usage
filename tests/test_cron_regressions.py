@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import re
+import subprocess
+import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -62,6 +69,126 @@ class LegacyBalanceTests(unittest.TestCase):
         self.assertEqual(included["legacy"]["session"]["remaining_percent"], 75.0)
         self.assertEqual(included["legacy"]["weekly"]["remaining_percent"], 40.0)
         self.assertEqual(result["total_available_usd"], 25.0)
+
+
+class MeCachePrivacyTests(unittest.TestCase):
+    """The optional /api/me response carries account PII; only the plan may persist."""
+
+    BALANCE = {
+        "included": {
+            "balance_usd": 30,
+            "allowance_usd": 60,
+            "period": {"from": "2026-12-03T00:00:00Z", "until": "2027-01-03T00:00:00Z"},
+        },
+        "purchased": {"balance_usd": 0},
+    }
+    ME = {"Name": "Example User", "Email": "user@example.com", "Plan": "pro"}
+
+    def setUp(self):
+        _load_client().clear_memory_cache()
+
+    def tearDown(self):
+        _load_client().clear_memory_cache()
+
+    def _fake_http(self, calls, allow_me=True):
+        def fake_http(method: str, path: str, api_key: str):
+            calls.append((method, path))
+            assert api_key == "test-only-fake-key"
+            if path == "/api/balance":
+                return self.BALANCE
+            if path == "/api/me":
+                if not allow_me:
+                    raise AssertionError("/api/me should have been served from cache")
+                return self.ME
+            raise AssertionError(path)
+
+        return fake_http
+
+    def _offline_hermes(self):
+        modules = {name: None for name in ("agent", "agent.secret_scope", "hermes_cli", "hermes_cli.config")}
+        return (
+            patch.dict(sys.modules, modules),
+            patch.dict(os.environ, {"OLLAMA_API_KEY": "test-only-fake-key"}),
+        )
+
+    def test_me_response_is_sanitized_to_plan_before_caching(self):
+        client = _load_client()
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp, self._offline_hermes()[0], self._offline_hermes()[1]:
+            out = client.fetch_summary(
+                hermes_home=Path(tmp), http_json=self._fake_http(calls)
+            )
+            dumped = json.dumps(out)
+            self.assertEqual(out["balance"]["plan"], "pro")
+            self.assertNotIn("Example User", dumped)
+            self.assertNotIn("user@example.com", dumped)
+
+            cache_files = list((Path(tmp) / "cache" / "ollama-cloud-usage").glob("me_*.json"))
+            self.assertEqual(len(cache_files), 1)
+            text = cache_files[0].read_text(encoding="utf-8")
+            self.assertNotIn("Example User", text)
+            self.assertNotIn("user@example.com", text)
+            self.assertEqual(json.loads(text)["data"], {"Plan": "pro"})
+
+    def test_existing_me_cache_with_pii_is_scrubbed_on_read(self):
+        client = _load_client()
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp, self._offline_hermes()[0], self._offline_hermes()[1]:
+            cache_dir = Path(tmp) / "cache" / "ollama-cloud-usage"
+            cache_dir.mkdir(parents=True)
+            fingerprint = client._key_fingerprint("test-only-fake-key")
+            cache_file = cache_dir / f"me_{fingerprint}.json"
+            cache_file.write_text(
+                json.dumps(
+                    {
+                        "fetched_at": time.time(),
+                        "data": self.ME,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            out = client.fetch_summary(
+                hermes_home=Path(tmp), http_json=self._fake_http(calls, allow_me=False)
+            )
+            self.assertNotIn("user@example.com", json.dumps(out))
+            text = cache_file.read_text(encoding="utf-8")
+            self.assertNotIn("Example User", text)
+            self.assertNotIn("user@example.com", text)
+            self.assertEqual(json.loads(text)["data"], {"Plan": "pro"})
+
+
+class DesktopHelperTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.source = (ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8")
+
+    def test_sub_cent_spend_is_not_rendered_as_zero(self):
+        # Test-only: evaluates the local, trusted plugin source; no external input.
+        script = r"""
+const fs = require('node:fs');
+const source = fs.readFileSync('desktop/plugin.js', 'utf8');
+const match = source.match(/function fmtUsd\(value\) \{[\s\S]*?\n\}/);
+if (!match) throw new Error('fmtUsd not found');
+const fmtUsd = new Function(`${match[0]}; return fmtUsd;`)();
+process.stdout.write(JSON.stringify([
+  fmtUsd(0),
+  fmtUsd(0.00003),
+  fmtUsd(0.005),
+  fmtUsd(1.234)
+]));
+"""
+        result = subprocess.run(
+            ["node", "-e", script], cwd=ROOT, text=True, capture_output=True, check=True
+        )
+        self.assertEqual(
+            json.loads(result.stdout),
+            ["$0.00", "< $0.0001", "$0.0050", "$1.23"],
+        )
+
+    def test_css_uses_the_defined_border_token(self):
+        self.assertEqual(self.source.count("var(--ui-border)"), 0)
+        self.assertGreaterEqual(self.source.count("var(--ui-stroke-secondary)"), 4)
 
 
 class DesktopSdkContractTests(unittest.TestCase):
