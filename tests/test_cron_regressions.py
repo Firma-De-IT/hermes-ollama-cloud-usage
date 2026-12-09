@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import re
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -104,17 +104,26 @@ class MeCachePrivacyTests(unittest.TestCase):
 
         return fake_http
 
-    def _offline_hermes(self):
-        modules = {name: None for name in ("agent", "agent.secret_scope", "hermes_cli", "hermes_cli.config")}
-        return (
-            patch.dict(sys.modules, modules),
-            patch.dict(os.environ, {"OLLAMA_API_KEY": "test-only-fake-key"}),
+    def _fake_secret_scope(self):
+        agent = types.ModuleType("agent")
+        scope = types.ModuleType("agent.secret_scope")
+        scope.get_secret = lambda name, default=None: (
+            "test-only-fake-key" if name == "OLLAMA_API_KEY" else default
+        )
+        return patch.dict(
+            sys.modules,
+            {
+                "agent": agent,
+                "agent.secret_scope": scope,
+                "hermes_cli": None,
+                "hermes_cli.config": None,
+            },
         )
 
     def test_me_response_is_sanitized_to_plan_before_caching(self):
         client = _load_client()
         calls = []
-        with tempfile.TemporaryDirectory() as tmp, self._offline_hermes()[0], self._offline_hermes()[1]:
+        with tempfile.TemporaryDirectory() as tmp, self._fake_secret_scope():
             out = client.fetch_summary(
                 hermes_home=Path(tmp), http_json=self._fake_http(calls)
             )
@@ -133,7 +142,7 @@ class MeCachePrivacyTests(unittest.TestCase):
     def test_existing_me_cache_with_pii_is_scrubbed_on_read(self):
         client = _load_client()
         calls = []
-        with tempfile.TemporaryDirectory() as tmp, self._offline_hermes()[0], self._offline_hermes()[1]:
+        with tempfile.TemporaryDirectory() as tmp, self._fake_secret_scope():
             cache_dir = Path(tmp) / "cache" / "ollama-cloud-usage"
             cache_dir.mkdir(parents=True)
             fingerprint = client._key_fingerprint("test-only-fake-key")
@@ -228,6 +237,17 @@ class DesktopSdkContractTests(unittest.TestCase):
         self.assertIn("weekly remaining", self.source)
         self.assertIn("Session ${", self.source)
         self.assertIn("Weekly ${", self.source)
+
+
+class ManifestConsistencyTests(unittest.TestCase):
+    def test_manifest_version_matches_plugin_yaml(self):
+        plugin_text = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
+        match = re.search(r"^version:\s*['\"]?([^'\"\s]+)", plugin_text, re.MULTILINE)
+        self.assertIsNotNone(match, "plugin.yaml has no version")
+        manifest = json.loads(
+            (ROOT / "dashboard" / "manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest.get("version"), match.group(1))
 
 
 if __name__ == "__main__":
