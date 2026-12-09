@@ -8,22 +8,29 @@ A Hermes Desktop plugin that displays live Ollama Cloud usage:
 
 ## Requirements
 
-- Hermes Agent with Hermes Desktop
+- Hermes Agent v0.21.6 or later with Hermes Desktop
 - An Ollama Cloud API key, declared as `requires_env: [OLLAMA_API_KEY]`
 - Python packages needed by the backend routes: `fastapi` and its runtime dependencies
 
 ## Install
 
-1. Install this directory as a Hermes plugin.
+Accepted into the [Hermes plugin catalog](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/ollama-cloud-usage.yaml).
+
+1. Install from the catalog:
+   ```bash
+   hermes plugins install ollama-cloud-usage
+   ```
+
+   If the plugin is not found, retry after the live catalog has refreshed.
+
 2. Set `OLLAMA_API_KEY` when prompted, or later with:
    ```bash
    hermes plugins config ollama-cloud-usage
    ```
-3. Enable the plugin:
-
-```bash
-hermes plugins enable ollama-cloud-usage
-```
+3. Enable the plugin if not already enabled during installation:
+   ```bash
+   hermes plugins enable ollama-cloud-usage
+   ```
 
 4. Reload desktop plugins, or restart Hermes Desktop.
 
@@ -40,12 +47,14 @@ model names below are synthetic and do not belong to a real account.
 
 - **Network calls:** HTTPS requests to `ollama.com` only — `GET /api/balance`,
   `GET /api/usage?range=24h|7d|30d&group_by=model`, and `POST /api/me` (optional,
-  plan label only). No other hosts are contacted. No telemetry, no analytics.
+  plan label only). Redirects are refused. No other hosts are contacted.
+  No telemetry, no analytics.
 - **Credentials:** `OLLAMA_API_KEY` is resolved only through Hermes's credential
   routes — `agent.secret_scope.get_secret` (profile-scoped) and, for standalone
   dev runs, `hermes_cli.config.get_env_value`. The plugin never reads `.env`,
   `auth.json`, or any other credential store itself, and never logs or returns
-  the key to the Desktop renderer.
+  the key to the Desktop renderer. If neither helper resolves the key, the
+  plugin reports it as unconfigured without reading the process environment.
 - **Data written:** a small response cache under
   `$HERMES_HOME/cache/ollama-cloud-usage/` (balance, usage, and plan-tier
   payloads only; the `/api/me` name and email are discarded before caching; no

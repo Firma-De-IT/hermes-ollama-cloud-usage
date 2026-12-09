@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import sys
+import types
+import urllib.request
+from email.message import Message
+from urllib.response import addinfourl
 from pathlib import Path
 from unittest.mock import patch
 
@@ -110,14 +115,17 @@ def test_normalize_usage_sorts_models_and_computes_cache_hit():
 
 
 def _block_hermes_secret_routes(monkeypatch):
-    """Force the client onto its own os.environ fallback so tests never read a real .env."""
+    """Prevent tests from reading real Hermes credentials."""
     for name in ("agent", "agent.secret_scope", "hermes_cli", "hermes_cli.config"):
         monkeypatch.setitem(sys.modules, name, None)
 
 
 def test_fetch_overview_uses_cache_and_never_leaks_key(tmp_path, monkeypatch):
     _block_hermes_secret_routes(monkeypatch)
-    monkeypatch.setenv("OLLAMA_API_KEY", "test-only-fake-key")
+    scope = types.ModuleType("agent.secret_scope")
+    scope.get_secret = lambda name: "test-only-fake-key" if name == "OLLAMA_API_KEY" else None
+    monkeypatch.setitem(sys.modules, "agent", types.ModuleType("agent"))
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", scope)
     calls = []
 
     def fake_http(method: str, path: str, api_key: str):
@@ -146,11 +154,62 @@ def test_fetch_overview_uses_cache_and_never_leaks_key(tmp_path, monkeypatch):
 
 def test_unconfigured_key_returns_clean_payload(tmp_path, monkeypatch):
     _block_hermes_secret_routes(monkeypatch)
-    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    monkeypatch.setenv("OLLAMA_API_KEY", "ambient-test-key")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    out = client_mod.fetch_summary(hermes_home=tmp_path)
+
+    def unexpected_http(*args):
+        pytest.fail("Missing scoped credentials should not trigger an HTTP request")
+
+    out = client_mod.fetch_summary(hermes_home=tmp_path, http_json=unexpected_http)
     assert out["configured"] is False
     assert out["error"]["code"] == "not_configured"
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "status"),
+    [
+        ("GET", "/api/balance", 301),
+        ("GET", "/api/balance", 302),
+        ("GET", "/api/usage?range=24h&group_by=model", 307),
+        ("POST", "/api/me", 303),
+        ("POST", "/api/me", 308),
+    ],
+)
+def test_authenticated_requests_do_not_follow_redirects(monkeypatch, method, path, status):
+    requests = []
+
+    def mock_https_open(self, request):
+        requests.append(request)
+        assert len(requests) == 1, "The client followed a redirect"
+        headers = Message()
+        headers["Location"] = "https://redirect.invalid/"
+        response = addinfourl(io.BytesIO(b""), headers, request.full_url, status)
+        response.msg = "Redirect"
+        return response
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", mock_https_open)
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: {})
+    with pytest.raises(client_mod.OllamaCloudError) as error:
+        client_mod.default_http_json(method, path, "test-only-fake-key")
+    assert error.value.code == "upstream_error"
+    assert error.value.status_code == 502
+    assert str(error.value) == f"Ollama Cloud returned an unexpected redirect ({status})."
+    assert len(requests) == 1
+    assert requests[0].full_url == f"https://ollama.com{path}"
+    assert requests[0].get_method() == method
+
+
+def test_authenticated_request_reads_success_response(monkeypatch):
+    def mock_https_open(self, request):
+        assert request.full_url == "https://ollama.com/api/balance"
+        assert request.get_header("Authorization") == "Bearer test-only-fake-key"
+        response = addinfourl(io.BytesIO(b'{"ok": true}'), Message(), request.full_url, 200)
+        response.msg = "OK"
+        return response
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", mock_https_open)
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: {})
+    assert client_mod.default_http_json("GET", "/api/balance", "test-only-fake-key") == {"ok": True}
 
 
 def test_fastapi_routes():

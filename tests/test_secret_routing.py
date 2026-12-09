@@ -86,10 +86,25 @@ class SecretRoutingTests(unittest.TestCase):
         self._install_config_stub("from-config")
         self.assertEqual(self.client.resolve_api_key(), ("from-config", "hermes config env"))
 
-    def test_falls_back_to_process_environment(self):
-        self._block_hermes_routes()
-        os.environ["OLLAMA_API_KEY"] = "from-environ"
-        self.assertEqual(self.client.resolve_api_key(), ("from-environ", "environment"))
+    def test_ignores_process_environment_when_hermes_helpers_miss(self):
+        self._install_scope_stub(None)
+        self._install_config_stub(None)
+        os.environ["OLLAMA_API_KEY"] = "from-ambient-environ"
+        self.assertEqual(self.client.resolve_api_key(), (None, "missing"))
+
+    def test_ignores_process_environment_when_scope_is_unavailable(self):
+        self._install_scope_stub(None)
+        self._install_config_stub(None)
+        os.environ["OLLAMA_API_KEY"] = "from-ambient-environ"
+
+        class UnscopedSecretError(Exception):
+            pass
+
+        def deny_unscoped_access(name):
+            raise UnscopedSecretError(name)
+
+        sys.modules["agent.secret_scope"].get_secret = deny_unscoped_access
+        self.assertEqual(self.client.resolve_api_key(), (None, "missing"))
 
     def test_missing_key_reports_missing(self):
         self._block_hermes_routes()

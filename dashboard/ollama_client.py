@@ -67,7 +67,6 @@ def resolve_api_key() -> tuple[Optional[str], str]:
        binds for the profile it is serving (public plugin API).
     2. ``hermes_cli.config.get_env_value`` — Hermes's own env layer, for
        standalone dev/test runs outside the plugin host (public plugin API).
-    3. ``os.environ`` — a caller that injected the value into the process.
 
     Returns ``(value, source_label)``; the key is never logged or returned to
     the renderer.
@@ -96,8 +95,7 @@ def resolve_api_key() -> tuple[Optional[str], str]:
         if val and str(val).strip():
             return str(val).strip(), "hermes config env"
 
-    env_val = (os.environ.get("OLLAMA_API_KEY") or "").strip()
-    return (env_val, "environment") if env_val else (None, "missing")
+    return None, "missing"
 
 
 def _hermes_home() -> Path:
@@ -142,6 +140,13 @@ def _write_disk_cache(cache_file: Path, payload: dict[str, Any]) -> None:
         _log.debug("ollama-cloud-usage: could not write disk cache %s", cache_file)
 
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Do not forward authenticated requests to a redirect destination."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def default_http_json(method: str, path: str, api_key: str) -> dict[str, Any]:
     url = f"{API_BASE}{path}"
     headers = {
@@ -151,10 +156,18 @@ def default_http_json(method: str, path: str, api_key: str) -> dict[str, Any]:
     }
     req = urllib.request.Request(url, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+        opener = urllib.request.build_opener(_NoRedirects())
+        with opener.open(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            exc.close()
+            raise OllamaCloudError(
+                "upstream_error",
+                f"Ollama Cloud returned an unexpected redirect ({exc.code}).",
+                status_code=502,
+            ) from exc
         body = ""
         try:
             body = exc.read().decode("utf-8", errors="replace")[:300]
