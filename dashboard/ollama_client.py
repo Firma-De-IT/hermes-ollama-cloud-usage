@@ -456,30 +456,31 @@ def _plan_only(raw: dict[str, Any]) -> dict[str, Any]:
     return {"Plan": plan} if plan else {}
 
 
-def fetch_summary(
+def _not_configured_summary(key_source: str) -> dict[str, Any]:
+    return {
+        "configured": False,
+        "key_source": key_source,
+        "error": {
+            "code": "not_configured",
+            "message": "OLLAMA_API_KEY is not set for this profile. Set it with `hermes plugins config ollama-cloud-usage`.",
+        },
+    }
+
+
+def _fetch_summary_for_credential(
     *,
+    api_key: str,
+    key_source: str,
+    fingerprint: str,
     force: bool = False,
     hermes_home: Optional[Path] = None,
     http_json: Callable[[str, str, str], dict[str, Any]] = default_http_json,
 ) -> dict[str, Any]:
-    """Fetch balance + plan metadata for the status bar chip and page header."""
-    api_key, key_source = resolve_api_key()
-    if not api_key:
-        return {
-            "configured": False,
-            "key_source": key_source,
-            "error": {
-                "code": "not_configured",
-                "message": "OLLAMA_API_KEY is not set for this profile. Set it with `hermes plugins config ollama-cloud-usage`.",
-            },
-        }
-
-    fp = _key_fingerprint(api_key)
     cdir = _cache_dir(hermes_home)
 
     bal_raw, bal_ts, bal_cached = _cached_fetch(
-        cache_key=f"balance:{fp}",
-        cache_file=cdir / f"balance_{fp}.json",
+        cache_key=f"balance:{fingerprint}",
+        cache_file=cdir / f"balance_{fingerprint}.json",
         ttl=BALANCE_TTL_SECONDS,
         force=force,
         fetcher=lambda: http_json("GET", "/api/balance", api_key),
@@ -488,8 +489,8 @@ def fetch_summary(
     me_raw: Optional[dict[str, Any]] = None
     try:
         me_raw, _, _ = _cached_fetch(
-            cache_key=f"me:{fp}",
-            cache_file=cdir / f"me_{fp}.json",
+            cache_key=f"me:{fingerprint}",
+            cache_file=cdir / f"me_{fingerprint}.json",
             ttl=ME_TTL_SECONDS,
             force=False,
             fetcher=lambda: http_json("POST", "/api/me", api_key),
@@ -507,6 +508,28 @@ def fetch_summary(
     }
 
 
+def fetch_summary(
+    *,
+    force: bool = False,
+    hermes_home: Optional[Path] = None,
+    http_json: Callable[[str, str, str], dict[str, Any]] = default_http_json,
+) -> dict[str, Any]:
+    """Fetch balance + plan metadata for the status bar chip and page header."""
+    api_key, key_source = resolve_api_key()
+    if not api_key:
+        return _not_configured_summary(key_source)
+
+    fingerprint = _key_fingerprint(api_key)
+    return _fetch_summary_for_credential(
+        api_key=api_key,
+        key_source=key_source,
+        fingerprint=fingerprint,
+        force=force,
+        hermes_home=hermes_home,
+        http_json=http_json,
+    )
+
+
 def fetch_overview(
     *,
     range_name: str = "30d",
@@ -515,22 +538,28 @@ def fetch_overview(
     http_json: Callable[[str, str, str], dict[str, Any]] = default_http_json,
 ) -> dict[str, Any]:
     """Fetch full dashboard payload: balance + usage timeseries & model breakdown."""
+    api_key, key_source = resolve_api_key()
+    if not api_key:
+        return _not_configured_summary(key_source)
+
+    fingerprint = _key_fingerprint(api_key)
     if range_name not in VALID_RANGES:
         range_name = "30d"
 
-    summary = fetch_summary(force=force, hermes_home=hermes_home, http_json=http_json)
-    if not summary.get("configured"):
-        return summary
-
-    api_key, _ = resolve_api_key()
-    assert api_key is not None
-    fp = _key_fingerprint(api_key)
+    summary = _fetch_summary_for_credential(
+        api_key=api_key,
+        key_source=key_source,
+        fingerprint=fingerprint,
+        force=force,
+        hermes_home=hermes_home,
+        http_json=http_json,
+    )
     cdir = _cache_dir(hermes_home)
     qs = urllib.parse.urlencode({"range": range_name, "group_by": "model"})
 
     usage_raw, usage_ts, usage_cached = _cached_fetch(
-        cache_key=f"usage:{range_name}:{fp}",
-        cache_file=cdir / f"usage_{range_name}_{fp}.json",
+        cache_key=f"usage:{range_name}:{fingerprint}",
+        cache_file=cdir / f"usage_{range_name}_{fingerprint}.json",
         ttl=USAGE_TTL_SECONDS,
         force=force,
         fetcher=lambda: http_json("GET", f"/api/usage?{qs}", api_key),
