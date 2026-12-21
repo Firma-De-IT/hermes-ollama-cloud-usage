@@ -8,24 +8,28 @@ A Hermes Desktop plugin that displays live Ollama Cloud usage:
 
 ## Requirements
 
-- Hermes Agent with Hermes Desktop
+- Hermes Agent v0.21.6 or later with Hermes Desktop
 - An Ollama Cloud API key, declared as `requires_env: [OLLAMA_API_KEY]`
 - Python packages needed by the backend routes: `fastapi` and its runtime dependencies
 
 ## Install
 
-1. Install this directory as a Hermes plugin.
-2. Set `OLLAMA_API_KEY` when prompted, or later with:
+This is a private modified copy of
+[atomicsapien/hermes-ollama-cloud-usage](https://github.com/atomicsapien/hermes-ollama-cloud-usage)
+(MIT). It adds every account in the `ollama-cloud` credential pool, and spend and
+tokens on session/weekly plans. The catalog version does not have these.
+
+1. Give the machine read access to this repository only.
+2. Install from this repository, not from the catalog:
    ```bash
-   hermes plugins config ollama-cloud-usage
+   hermes plugins install <Git URL of this repository> --enable
    ```
-3. Enable the plugin:
+3. Restart the Hermes dashboard.
+4. When Hermes Desktop connects to a remote Hermes, copy `desktop/plugin.js` to
+   `desktop-plugins/ollama-cloud-usage/plugin.js` in the Hermes folder of the
+   computer Desktop runs on (`%LOCALAPPDATA%\hermes` on Windows), then restart it.
 
-```bash
-hermes plugins enable ollama-cloud-usage
-```
-
-4. Reload desktop plugins, or restart Hermes Desktop.
+Bring in a new upstream version with `git fetch upstream && git merge upstream/main`.
 
 ## Screenshots
 
@@ -49,7 +53,8 @@ model names below are synthetic and do not belong to a real account.
   the key to the Desktop renderer. If neither helper resolves the key, the
   plugin reports it as unconfigured without reading the process environment.
 - **Data written:** a small response cache under
-  `$HERMES_HOME/cache/ollama-cloud-usage/` (balance/usage payloads only; no
+  `$HERMES_HOME/cache/ollama-cloud-usage/` (balance, usage, and plan-tier
+  payloads only; the `/api/me` name and email are discarded before caching; no
   credentials). Cache filenames use a SHA-256 prefix of the key as a namespace,
   which is not reversible to the key.
 - **Data read:** session/weekly plans get only request counts from Ollama, so spend and

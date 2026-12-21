@@ -3,6 +3,6 @@
   "label": "Ollama Cloud Usage",
   "description": "Live Ollama Cloud credit balance, reset window, spend history, and per-model breakdown.",
   "icon": "Cloud",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "api": "plugin_api.py"
 }

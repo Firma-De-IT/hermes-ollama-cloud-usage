@@ -152,6 +152,39 @@ def test_fetch_overview_uses_cache_and_never_leaks_key(tmp_path, monkeypatch):
     assert len(calls) == 3  # served from cache
 
 
+def test_fetch_overview_pins_one_credential_snapshot(tmp_path, monkeypatch):
+    _block_hermes_secret_routes(monkeypatch)
+    scope = types.ModuleType("agent.secret_scope")
+    resolved_keys = iter(("profile-a-key", "profile-b-key"))
+    resolutions = []
+
+    def changing_secret(name):
+        resolutions.append(name)
+        return next(resolved_keys) if name == "OLLAMA_API_KEY" else None
+
+    scope.get_secret = changing_secret
+    monkeypatch.setitem(sys.modules, "agent", types.ModuleType("agent"))
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", scope)
+    calls = []
+
+    def fake_http(method: str, path: str, api_key: str):
+        calls.append((method, path, api_key))
+        assert api_key == "profile-a-key"
+        if path == "/api/balance":
+            return SAMPLE_BALANCE
+        if path == "/api/me":
+            return SAMPLE_ME
+        if path.startswith("/api/usage"):
+            return SAMPLE_USAGE
+        raise AssertionError(path)
+
+    out = client_mod.fetch_overview(range_name="24h", hermes_home=tmp_path, http_json=fake_http)
+
+    assert out["configured"] is True
+    assert resolutions == ["OLLAMA_API_KEY"]
+    assert [api_key for _, _, api_key in calls] == ["profile-a-key"] * 3
+
+
 def test_unconfigured_key_returns_clean_payload(tmp_path, monkeypatch):
     _block_hermes_secret_routes(monkeypatch)
     monkeypatch.setenv("OLLAMA_API_KEY", "ambient-test-key")
