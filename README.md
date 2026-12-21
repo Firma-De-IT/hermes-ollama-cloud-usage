@@ -52,6 +52,9 @@ model names below are synthetic and do not belong to a real account.
   `$HERMES_HOME/cache/ollama-cloud-usage/` (balance/usage payloads only; no
   credentials). Cache filenames use a SHA-256 prefix of the key as a namespace,
   which is not reversible to the key.
+- **Data read:** session/weekly plans get only request counts from Ollama, so spend and
+  tokens come from this profile's `state.db` (table `session_model_usage`, opened
+  read-only) and prices from Hermes's `models_dev_cache.json`. Spend is an estimate.
 - **Shell commands:** `scripts/health_check.py` is a developer/CI helper and is
   never run at install time. When run manually it executes `node --check`,
   `hermes plugins validate`, `python -m unittest`, and `uv run ... pytest`.

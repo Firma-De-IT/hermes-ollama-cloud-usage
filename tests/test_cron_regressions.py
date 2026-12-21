@@ -62,6 +62,23 @@ class LegacyBalanceTests(unittest.TestCase):
         self.assertEqual(included["legacy"]["session"]["remaining_percent"], 75.0)
         self.assertEqual(included["legacy"]["weekly"]["remaining_percent"], 40.0)
         self.assertEqual(result["total_available_usd"], 25.0)
+        self.assertEqual(included["limit_name"], "weekly")
+
+    def test_legacy_session_drives_numbers_when_it_has_less_left(self):
+        client = _load_client()
+        result = client.normalize_balance(
+            {
+                "included": {
+                    "session": {"remaining_percent": 12, "resets_at": "2026-12-03T07:00:00Z"},
+                    "weekly": {"remaining_percent": 70, "resets_at": "2026-12-08T00:00:00Z"},
+                }
+            }
+        )
+        included = result["included"]
+        self.assertEqual(included["limit_name"], "session")
+        self.assertEqual(included["remaining_pct"], 12.0)
+        self.assertEqual(included["used_pct"], 88.0)
+        self.assertEqual(included["period_until"], "2026-12-03T07:00:00Z")
 
 
 class DesktopSdkContractTests(unittest.TestCase):
@@ -97,10 +114,9 @@ class DesktopSdkContractTests(unittest.TestCase):
 
     def test_legacy_balance_ui_uses_percentages_not_zero_dollars(self):
         self.assertIn("inc?.kind === 'legacy'", self.source)
-        self.assertIn("Ollama W ${Math.round(Number(inc.remaining_pct || 0))}% left", self.source)
-        self.assertIn("weekly remaining", self.source)
-        self.assertIn("Session ${", self.source)
-        self.assertIn("Weekly ${", self.source)
+        self.assertIn("Math.round(Number(inc.remaining_pct || 0))}% left", self.source)
+        self.assertIn("${inc?.limit_name || 'weekly'} remaining", self.source)
+        self.assertIn("legacyLimitsText(inc)} remaining", self.source)
 
 
 if __name__ == "__main__":

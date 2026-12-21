@@ -76,8 +76,8 @@ const CSS = `
   transition: width 240ms ease;
 }
 .ocu-popover {
-  width: 296px;
-  padding: 12px;
+  width: 320px;
+  padding: 14px;
   font-size: 12px;
   color: var(--ui-text-primary);
 }
@@ -168,8 +168,12 @@ const CSS = `
   border-bottom: none;
 }
 .ocu-num {
-  text-align: right;
   font-variant-numeric: tabular-nums;
+}
+.ocu-table th.ocu-num,
+.ocu-table td.ocu-num {
+  text-align: right;
+  white-space: nowrap;
 }
 .ocu-mono {
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
@@ -177,10 +181,32 @@ const CSS = `
 `;
 
 function fmtUsd(value) {
+  if (value === null) return '—';
   const num = Number(value || 0);
   if (num === 0) return '$0.00';
   if (num < 0.01) return `$${num.toFixed(4)}`;
   return `$${num.toFixed(2)}`;
+}
+
+// null = the source does not report it; never show that as zero.
+function fmtCount(value) {
+  return value === null ? '—' : compactNumber(value || 0);
+}
+
+function fmtPct(value) {
+  return value === null ? '—' : `${Number(value || 0).toFixed(1)}%`;
+}
+
+function meteringNote(usage, multi) {
+  const m = usage?.metering;
+  if (m?.source === 'none') {
+    return multi
+      ? 'Ollama reports only request counts on this plan. Choose All to see spend and tokens recorded by Hermes.'
+      : 'Ollama reports only request counts on this plan, and Hermes has no usage records to read.';
+  }
+  if (m?.source !== 'hermes') return null;
+  const unpriced = m.unpriced?.length ? ` No price for: ${m.unpriced.join(', ')}.` : '';
+  return `Ollama reports only request counts on this plan. Spend and tokens come from this Hermes profile (${compactNumber(m.hermes_requests || 0)} calls recorded, ${compactNumber(usage?.totals?.request_count || 0)} requests at Ollama). Spend is an estimate at list prices, not a charge.${unpriced}`;
 }
 
 function fmtPlan(plan) {
@@ -249,6 +275,115 @@ function errorMessage(error) {
   if (error.detail && typeof error.detail === 'object' && error.detail.message) return error.detail.message;
   if (error.message) return error.message;
   return String(error);
+}
+
+function limitLabel(inc) {
+  if (inc?.limit_name === 'session') return 'Session limit';
+  if (inc?.limit_name === 'weekly') return 'Weekly limit';
+  return 'Available balance';
+}
+
+// The other legacy limit (the one that is NOT driving the headline number).
+function otherLimit(inc) {
+  if (inc?.kind !== 'legacy') return null;
+  const other = inc?.limit_name === 'session' ? 'weekly' : 'session';
+  const value = inc?.legacy?.[other];
+  return value ? { name: other === 'session' ? 'Session' : 'Weekly', value } : null;
+}
+
+// Only the limits this plan really has: a missing one is not "0% left".
+function legacyLimitsText(inc) {
+  return [['Session', inc?.legacy?.session], ['Weekly', inc?.legacy?.weekly]]
+    .filter(([, limit]) => limit)
+    .map(([name, limit]) => `${name} ${Number(limit.remaining_percent || 0).toFixed(0)}%`)
+    .join(' · ');
+}
+
+// No included allowance: the account runs on purchased credits alone.
+function isPrepaid(bal) {
+  return bal?.included?.kind === 'credits' && !(Number(bal.included.allowance_usd) > 0);
+}
+
+function shortLabel(acc) {
+  if (!acc) return '';
+  const label = String(acc.label || `#${acc.index}`);
+  return label === 'OLLAMA_API_KEY' ? `#${acc.index}` : label.length > 14 ? `${label.slice(0, 13)}…` : label;
+}
+
+function accountRemainingText(acc) {
+  const inc = acc?.balance?.included;
+  if (!inc) return acc?.error?.message || 'No data';
+  if (inc.kind === 'legacy') {
+    const s = inc.legacy?.session;
+    const w = inc.legacy?.weekly;
+    const parts = [];
+    if (s) parts.push(`S ${Number(s.remaining_percent || 0).toFixed(0)}%`);
+    if (w) parts.push(`W ${Number(w.remaining_percent || 0).toFixed(0)}%`);
+    return `${parts.join(' · ')} left`;
+  }
+  if (isPrepaid(acc.balance)) return `${fmtUsd(acc.balance.purchased?.balance_usd)} left`;
+  return `${fmtUsd(inc.remaining_usd)} / ${fmtUsd(inc.allowance_usd)} left`;
+}
+
+function accountState(acc) {
+  if (acc?.pool_status === 'dead') return { tone: 'bad', text: 'Key rejected' };
+  if (acc?.pool_status === 'exhausted') {
+    return {
+      tone: 'bad',
+      text: acc.pool_status_until ? `Paused ${fmtResetCountdown(acc.pool_status_until)}` : 'Paused',
+    };
+  }
+  if (acc?.error) return { tone: 'bad', text: 'Error' };
+  const used = Number(acc?.balance?.included?.used_pct || 0);
+  return { tone: toneForUsedPct(used), text: acc?.active ? 'In use' : 'Ready' };
+}
+
+function AccountsList({ accounts, selectedId, onSelect }) {
+  return jsx('div', {
+    style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+    children: accounts.map((acc) => {
+      const state = accountState(acc);
+      const selected = selectedId === acc.id;
+      return jsxs(onSelect ? 'button' : 'div', {
+        type: onSelect ? 'button' : undefined,
+        onClick: onSelect ? () => onSelect(acc.id) : undefined,
+        title: acc.error?.message || `${acc.label}: ${accountRemainingText(acc)}`,
+        style: {
+          display: 'grid',
+          gridTemplateColumns: 'auto 1fr auto',
+          alignItems: 'center',
+          gap: '8px',
+          padding: '5px 8px',
+          borderRadius: '6px',
+          border: 'none',
+          textAlign: 'left',
+          font: 'inherit',
+          color: 'inherit',
+          cursor: onSelect ? 'pointer' : 'default',
+          background: selected || acc.active ? 'var(--ui-bg-tertiary)' : 'transparent',
+          fontSize: '11.5px',
+        },
+        children: [
+          jsx(StatusDot, { tone: state.tone }),
+          jsxs('span', {
+            style: { display: 'flex', flexDirection: 'column', minWidth: 0 },
+            children: [
+              jsx('span', {
+                style: { fontWeight: acc.active ? 600 : 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                children: `${acc.index}. ${acc.label}`,
+              }),
+              jsx('span', { style: { color: 'var(--ui-text-tertiary)', fontSize: '10.5px' }, children: state.text }),
+            ],
+          }),
+          jsx('span', {
+            className: 'ocu-num',
+            style: { whiteSpace: 'nowrap', color: acc.error ? 'var(--ui-text-tertiary)' : undefined },
+            children: acc.error ? '—' : accountRemainingText(acc),
+          }),
+        ],
+      }, acc.id);
+    }),
+  });
 }
 
 function StatCard({ label, value, sub, icon: Icon }) {
@@ -362,6 +497,7 @@ function ModelsTable({ models, remainder }) {
             jsx('th', { className: 'ocu-num', children: 'Share' }),
             jsx('th', { className: 'ocu-num', children: 'Requests' }),
             jsx('th', { className: 'ocu-num', children: 'Input' }),
+            jsx('th', { className: 'ocu-num', children: 'Cached' }),
             jsx('th', { className: 'ocu-num', children: 'Output' }),
             jsx('th', { className: 'ocu-num', children: 'Cache Hit' }),
           ],
@@ -382,15 +518,16 @@ function ModelsTable({ models, remainder }) {
                 jsx('td', {
                   className: 'ocu-num',
                   style: { color: 'var(--ui-text-secondary)' },
-                  children: `${Number(row.share_pct || 0).toFixed(1)}%`,
+                  children: fmtPct(row.share_pct),
                 }),
-                jsx('td', { className: 'ocu-num', children: compactNumber(row.request_count || 0) }),
-                jsx('td', { className: 'ocu-num', children: compactNumber(row.input_tokens || 0) }),
-                jsx('td', { className: 'ocu-num', children: compactNumber(row.output_tokens || 0) }),
+                jsx('td', { className: 'ocu-num', children: fmtCount(row.request_count) }),
+                jsx('td', { className: 'ocu-num', children: fmtCount(row.input_tokens) }),
+                jsx('td', { className: 'ocu-num', children: fmtCount(row.cached_input_tokens) }),
+                jsx('td', { className: 'ocu-num', children: fmtCount(row.output_tokens) }),
                 jsx('td', {
                   className: 'ocu-num',
                   style: { color: 'var(--ui-text-secondary)' },
-                  children: `${Number(row.cache_hit_pct || 0).toFixed(1)}%`,
+                  children: fmtPct(row.cache_hit_pct),
                 }),
               ],
             },
@@ -426,20 +563,22 @@ function UsagePage({ ctx, cacheRoot }) {
   const connection = useValue(host.state.connectionId) || 'local';
   const profile = useValue(host.state.profile) || 'default';
   const [range, setRange] = useState('30d');
+  const [account, setAccount] = useState('all');
   const [refreshing, setRefreshing] = useState(false);
 
-  const queryKey = [...cacheRoot, connection, profile, 'overview', range];
+  const accountQs = account !== 'active' ? `&account=${encodeURIComponent(account)}` : '';
+  const queryKey = [...cacheRoot, connection, profile, 'overview', range, account];
   const query = useQuery({
     queryKey,
     retry: false,
     refetchInterval: OVERVIEW_POLL_MS,
-    queryFn: () => ctx.rest(`/overview?range=${encodeURIComponent(range)}`),
+    queryFn: () => ctx.rest(`/overview?range=${encodeURIComponent(range)}${accountQs}`),
   });
 
   async function handleForceRefresh() {
     setRefreshing(true);
     try {
-      const fresh = await ctx.rest(`/overview?range=${encodeURIComponent(range)}&force=true`);
+      const fresh = await ctx.rest(`/overview?range=${encodeURIComponent(range)}${accountQs}&force=true`);
       queryClient.setQueryData(queryKey, fresh);
       queryClient.invalidateQueries({ queryKey: [...cacheRoot, connection, profile, 'summary'] });
     } catch {
@@ -456,8 +595,18 @@ function UsagePage({ ctx, cacheRoot }) {
   const totals = usage?.totals;
   const usedPct = Number(inc?.used_pct || 0);
   const isLegacy = inc?.kind === 'legacy';
-  const legacySession = inc?.legacy?.session;
-  const legacyWeekly = inc?.legacy?.weekly;
+  const prepaid = isPrepaid(bal);
+  const accounts = data?.accounts || [];
+  const multi = accounts.length > 1;
+  const shownAcc = accounts.find((a) => a.id === data?.account_id);
+  const usageLabel = data?.usage_account === 'all' ? 'all accounts' : shownAcc?.label;
+  const estimated = usage?.metering?.source === 'hermes';
+  const note = meteringNote(usage, multi);
+  const accountOptions = [
+    { id: 'active', label: 'In use' },
+    ...accounts.map((a) => ({ id: a.id, label: shortLabel(a) })),
+    { id: 'all', label: 'All' },
+  ];
 
   return jsx('main', {
     className: 'ocu-page',
@@ -492,14 +641,21 @@ function UsagePage({ ctx, cacheRoot }) {
                 jsx('div', {
                   style: { fontSize: '12px', color: 'var(--ui-text-secondary)' },
                   children: data?.configured
-                    ? `Profile: ${profile} · Key: ${data.key_source} · Updated ${fmtUpdatedAgo(data.usage_fetched_at || data.fetched_at)}`
+                    ? `Profile: ${profile} · ${multi ? `Account: ${shownAcc?.label} · Usage: ${usageLabel}` : `Key: ${data.key_source}`} · Updated ${fmtUpdatedAgo(data.usage_fetched_at || data.fetched_at)}${data.usage_skipped?.length ? ` · Skipped: ${data.usage_skipped.join(', ')}` : ''}`
                     : `Profile: ${profile}`,
                 }),
               ],
             }),
             jsxs('div', {
-              style: { display: 'flex', alignItems: 'center', gap: '10px' },
+              style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px' },
               children: [
+                multi
+                  ? jsx(SegmentedControl, {
+                      options: accountOptions,
+                      value: account,
+                      onChange: setAccount,
+                    })
+                  : null,
                 jsx(SegmentedControl, {
                   options: RANGE_OPTIONS,
                   value: range,
@@ -547,6 +703,23 @@ function UsagePage({ ctx, cacheRoot }) {
               : jsxs('div', {
                   style: { display: 'flex', flexDirection: 'column', gap: '18px' },
                   children: [
+                    multi
+                      ? jsxs('section', {
+                          className: 'ocu-card',
+                          style: { display: 'flex', flexDirection: 'column', gap: '8px' },
+                          children: [
+                            jsx('div', {
+                              style: { fontSize: '13px', fontWeight: 600 },
+                              children: `Accounts in rotation · ${data.accounts_usable}/${accounts.length} usable`,
+                            }),
+                            jsx(AccountsList, {
+                              accounts,
+                              selectedId: data.usage_account === 'all' ? null : data.account_id,
+                              onSelect: setAccount,
+                            }),
+                          ],
+                        })
+                      : null,
                     // Quota progress card
                     jsxs('section', {
                       className: 'ocu-card',
@@ -568,14 +741,16 @@ function UsagePage({ ctx, cacheRoot }) {
                                   className: 'ocu-num',
                                   style: { fontSize: '26px', fontWeight: 700, letterSpacing: '-0.02em' },
                                   children: isLegacy
-                                    ? `${Number(inc?.remaining_pct || 0).toFixed(0)}% weekly remaining`
-                                    : fmtUsd(inc?.remaining_usd),
+                                    ? `${Number(inc?.remaining_pct || 0).toFixed(0)}% ${inc?.limit_name || 'weekly'} remaining`
+                                    : fmtUsd(prepaid ? bal?.purchased?.balance_usd : inc?.remaining_usd),
                                 }),
                                 jsx('span', {
                                   style: { fontSize: '13px', color: 'var(--ui-text-secondary)' },
                                   children: isLegacy
-                                    ? `Session ${Number(legacySession?.remaining_percent || 0).toFixed(0)}% · Weekly ${Number(legacyWeekly?.remaining_percent || 0).toFixed(0)}% remaining`
-                                    : `remaining of ${fmtUsd(inc?.allowance_usd)} included allowance`,
+                                    ? `${legacyLimitsText(inc)} remaining`
+                                    : prepaid
+                                      ? 'purchased credits remaining'
+                                      : `remaining of ${fmtUsd(inc?.allowance_usd)} included allowance`,
                                 }),
                               ],
                             }),
@@ -592,7 +767,7 @@ function UsagePage({ ctx, cacheRoot }) {
                                   style: { display: 'inline-flex', alignItems: 'center', gap: '5px' },
                                   children: [
                                     jsx(icons.Clock, { className: 'size-3.5' }),
-                                    `Resets in ${fmtResetCountdown(inc?.period_until)} (${fmtDateShort(inc?.period_until)})`,
+                                    prepaid ? 'No reset' : `Resets in ${fmtResetCountdown(inc?.period_until)} (${fmtDateShort(inc?.period_until)})`,
                                   ],
                                 }),
                               ],
@@ -621,7 +796,7 @@ function UsagePage({ ctx, cacheRoot }) {
                           children: [
                             jsx('span', {
                               children: isLegacy
-                                ? `Weekly used: ${usedPct.toFixed(1)}%`
+                                ? `${limitLabel(inc)} used: ${usedPct.toFixed(1)}%`
                                 : `Used this cycle: ${fmtUsd(inc?.used_usd)} (${usedPct.toFixed(1)}%)`,
                             }),
                             jsx('span', {
@@ -637,7 +812,7 @@ function UsagePage({ ctx, cacheRoot }) {
                       className: 'ocu-stat-grid',
                       children: [
                         jsx(StatCard, {
-                          label: `Spend (${range})`,
+                          label: `${estimated ? 'Estimated spend' : 'Spend'} (${range})`,
                           value: fmtUsd(totals?.usage_usd),
                           sub: `${usage?.buckets?.length || 0} ${usage?.granularity === 'hour' ? 'hourly' : 'daily'} buckets`,
                           icon: icons.CreditCard,
@@ -650,18 +825,25 @@ function UsagePage({ ctx, cacheRoot }) {
                         }),
                         jsx(StatCard, {
                           label: 'Tokens Processed',
-                          value: compactNumber(totals?.total_tokens || 0),
-                          sub: `${compactNumber(totals?.input_tokens || 0)} in · ${compactNumber(totals?.output_tokens || 0)} out`,
+                          value: fmtCount(totals?.total_tokens),
+                          sub: `${fmtCount(totals?.input_tokens)} in · ${fmtCount(totals?.output_tokens)} out`,
                           icon: icons.Cpu,
                         }),
                         jsx(StatCard, {
                           label: 'Prompt Cache Hit',
-                          value: `${Number(totals?.cache_hit_pct || 0).toFixed(1)}%`,
-                          sub: `${compactNumber(totals?.cached_input_tokens || 0)} cached input tokens`,
+                          value: fmtPct(totals?.cache_hit_pct),
+                          sub: `${fmtCount(totals?.cached_input_tokens)} cached input tokens`,
                           icon: icons.Zap,
                         }),
                       ],
                     }),
+
+                    note
+                      ? jsx('div', {
+                          style: { fontSize: '12px', lineHeight: 1.5, color: 'var(--ui-text-secondary)' },
+                          children: note,
+                        })
+                      : null,
 
                     // Spend timeseries chart
                     jsxs('section', {
@@ -677,7 +859,7 @@ function UsagePage({ ctx, cacheRoot }) {
                           children: [
                             jsx('h2', {
                               style: { margin: 0, fontSize: '14px', fontWeight: 600 },
-                              children: `Spend Over Time (${range})`,
+                              children: `${estimated ? 'Estimated Spend' : 'Spend'} Over Time (${range})`,
                             }),
                             jsx('span', {
                               style: { fontSize: '11.5px', color: 'var(--ui-text-tertiary)' },
@@ -754,8 +936,11 @@ function StatusbarChip({ ctx, cacheRoot }) {
   const inc = bal?.included;
   const usedPct = Number(inc?.used_pct || 0);
   const isLegacy = inc?.kind === 'legacy';
-  const legacySession = inc?.legacy?.session;
-  const legacyWeekly = inc?.legacy?.weekly;
+  const prepaid = isPrepaid(bal);
+  const accounts = data?.accounts || [];
+  const multi = accounts.length > 1;
+  const activeAcc = accounts.find((a) => a.id === data?.account_id);
+  const other = otherLimit(inc);
 
   let chipText = 'Ollama …';
   let tone = 'muted';
@@ -766,9 +951,13 @@ function StatusbarChip({ ctx, cacheRoot }) {
     chipText = 'Ollama unconfigured';
     tone = 'muted';
   } else if (inc) {
+    const who = multi ? ` ${shortLabel(activeAcc)}` : '';
     chipText = isLegacy
-      ? `Ollama W ${Math.round(Number(inc.remaining_pct || 0))}% left`
-      : `Ollama ${Math.round(usedPct)}% · ${fmtUsd(inc.remaining_usd)} left`;
+      ? `Ollama${who} ${Math.round(Number(inc.remaining_pct || 0))}% left`
+      : prepaid
+        ? `Ollama${who} ${fmtUsd(bal.purchased?.balance_usd)} left`
+        : `Ollama${who} ${Math.round(usedPct)}% · ${fmtUsd(inc.remaining_usd)} left`;
+    if (multi) chipText += ` · ${data.accounts_usable}/${accounts.length}`;
     tone = toneForUsedPct(usedPct);
   }
 
@@ -783,8 +972,10 @@ function StatusbarChip({ ctx, cacheRoot }) {
           className: 'ocu-chip',
           title: inc
             ? isLegacy
-              ? `Ollama Cloud legacy plan: Session ${Number(legacySession?.remaining_percent || 0).toFixed(0)}% · Weekly ${Number(legacyWeekly?.remaining_percent || 0).toFixed(0)}% remaining · Resets in ${fmtResetCountdown(inc.period_until)}`
-              : `Ollama Cloud (${fmtPlan(bal?.plan)}): ${fmtUsd(inc.used_usd)} / ${fmtUsd(inc.allowance_usd)} used · Resets in ${fmtResetCountdown(inc.period_until)}`
+              ? `Ollama Cloud${multi ? ` (${activeAcc?.label})` : ''} legacy plan: ${legacyLimitsText(inc)} remaining · Resets in ${fmtResetCountdown(inc.period_until)}`
+              : prepaid
+                ? `Ollama Cloud (${fmtPlan(bal?.plan)}): ${fmtUsd(bal.purchased?.balance_usd)} purchased credits left`
+                : `Ollama Cloud (${fmtPlan(bal?.plan)}): ${fmtUsd(inc.used_usd)} / ${fmtUsd(inc.allowance_usd)} used · Resets in ${fmtResetCountdown(inc.period_until)}`
             : 'Ollama Cloud Usage',
           children: [
             jsx(StatusDot, { tone }),
@@ -846,34 +1037,65 @@ function StatusbarChip({ ctx, cacheRoot }) {
                         style: { display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 },
                         children: [
                           jsx(icons.Cloud, { className: 'size-3.5' }),
-                          jsx('span', { children: 'Ollama Cloud' }),
+                          jsx('span', { children: multi ? `Ollama Cloud · ${activeAcc?.label}` : 'Ollama Cloud' }),
                         ],
                       }),
                       bal?.plan ? jsx(Badge, { variant: 'muted', children: fmtPlan(bal.plan) }) : null,
                     ],
                   }),
                   jsxs('div', {
-                    style: { display: 'flex', flexDirection: 'column', gap: '5px' },
+                    style: { display: 'flex', flexDirection: 'column', gap: '10px' },
                     children: [
                       jsxs('div', {
-                        style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' },
+                        style: { display: 'flex', flexDirection: 'column', gap: '3px' },
                         children: [
                           jsx('span', {
-                            className: 'ocu-num',
-                            style: { fontSize: '16px', fontWeight: 700 },
-                            children: isLegacy
-                              ? `${Number(inc?.remaining_pct || 0).toFixed(0)}% weekly remaining`
-                              : `${fmtUsd(inc?.remaining_usd)} left`,
+                            style: {
+                              fontSize: '10px',
+                              fontWeight: 600,
+                              letterSpacing: '0.05em',
+                              textTransform: 'uppercase',
+                              color: 'var(--ui-text-tertiary)',
+                            },
+                            children: prepaid ? 'Purchased credits' : limitLabel(inc),
                           }),
                           jsx('span', {
-                            style: { fontSize: '11px', color: 'var(--ui-text-secondary)' },
+                            className: 'ocu-num',
+                            style: { fontSize: '22px', fontWeight: 700, lineHeight: 1.2 },
                             children: isLegacy
-                              ? `Session ${Number(legacySession?.remaining_percent || 0).toFixed(0)}% · Weekly ${Number(legacyWeekly?.remaining_percent || 0).toFixed(0)}% remaining`
-                              : `${fmtUsd(inc?.used_usd)} / ${fmtUsd(inc?.allowance_usd)}`,
+                              ? `${Number(inc?.remaining_pct || 0).toFixed(0)}% remaining`
+                              : `${fmtUsd(prepaid ? bal?.purchased?.balance_usd : inc?.remaining_usd)} left`,
                           }),
                         ],
                       }),
-                      jsx('div', {
+                      (isLegacy ? other : !prepaid)
+                        ? jsxs('div', {
+                        style: {
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '12px',
+                          padding: '7px 9px',
+                          borderRadius: '6px',
+                          background: 'var(--ui-bg-tertiary)',
+                          fontSize: '11.5px',
+                        },
+                        children: [
+                          jsx('span', {
+                            style: { color: 'var(--ui-text-secondary)' },
+                            children: isLegacy ? `${other.name} limit` : 'Included usage',
+                          }),
+                          jsx('span', {
+                            className: 'ocu-num',
+                            style: { fontWeight: 600, whiteSpace: 'nowrap' },
+                            children: isLegacy
+                              ? `${Number(other.value.remaining_percent || 0).toFixed(0)}% remaining`
+                              : `${fmtUsd(inc?.used_usd)} / ${fmtUsd(inc?.allowance_usd)}`,
+                          }),
+                        ],
+                      })
+                        : null,
+                      prepaid ? null : jsx('div', {
                         className: 'ocu-progress-track',
                         children: jsx('div', {
                           className: 'ocu-progress-fill',
@@ -883,7 +1105,7 @@ function StatusbarChip({ ctx, cacheRoot }) {
                           },
                         }),
                       }),
-                      jsxs('div', {
+                      prepaid ? null : jsxs('div', {
                         style: {
                           display: 'flex',
                           justifyContent: 'space-between',
@@ -897,7 +1119,25 @@ function StatusbarChip({ ctx, cacheRoot }) {
                       }),
                     ],
                   }),
-                  bal?.purchased?.balance_usd > 0
+                  multi
+                    ? jsxs('div', {
+                        style: { display: 'flex', flexDirection: 'column', gap: '6px' },
+                        children: [
+                          jsx('span', {
+                            style: {
+                              fontSize: '10px',
+                              fontWeight: 600,
+                              letterSpacing: '0.05em',
+                              textTransform: 'uppercase',
+                              color: 'var(--ui-text-tertiary)',
+                            },
+                            children: `Accounts in rotation · ${data.accounts_usable}/${accounts.length} usable`,
+                          }),
+                          jsx(AccountsList, { accounts }),
+                        ],
+                      })
+                    : null,
+                  !prepaid && bal?.purchased?.balance_usd > 0
                     ? jsxs('div', {
                         style: {
                           display: 'flex',

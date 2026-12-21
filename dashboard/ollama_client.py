@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -295,8 +296,9 @@ def normalize_balance(raw: dict[str, Any], me: Optional[dict[str, Any]] = None) 
     session = legacy_limit(included.get("session"))
     weekly = legacy_limit(included.get("weekly"))
     if session is not None or weekly is not None:
-        primary = weekly or session
-        assert primary is not None
+        # The limit with less left is the one that blocks requests first, so it drives the numbers.
+        candidates = [(name, lim) for name, lim in (("weekly", weekly), ("session", session)) if lim is not None]
+        limit_name, primary = min(candidates, key=lambda c: c[1]["remaining_percent"])
         remaining_pct = float(primary["remaining_percent"])
         return {
             "plan": plan,
@@ -310,6 +312,7 @@ def normalize_balance(raw: dict[str, Any], me: Optional[dict[str, Any]] = None) 
                 "remaining_pct": remaining_pct,
                 "period_from": None,
                 "period_until": primary["resets_at"],
+                "limit_name": limit_name,
                 "legacy": {"session": session, "weekly": weekly},
             },
             "purchased": {"balance_usd": round(purchased_usd, 6)},
@@ -335,6 +338,7 @@ def normalize_balance(raw: dict[str, Any], me: Optional[dict[str, Any]] = None) 
             "remaining_pct": round(remaining_pct, 2),
             "period_from": period.get("from"),
             "period_until": period.get("until"),
+            "limit_name": "credits",
             "legacy": None,
         },
         "purchased": {"balance_usd": round(purchased_usd, 6)},
@@ -428,34 +432,137 @@ def normalize_usage(raw: dict[str, Any], range_name: str) -> dict[str, Any]:
     }
 
 
-def fetch_summary(
-    *,
-    force: bool = False,
-    hermes_home: Optional[Path] = None,
-    http_json: Callable[[str, str, str], dict[str, Any]] = default_http_json,
-) -> dict[str, Any]:
-    """Fetch balance + plan metadata for the status bar chip and page header."""
+POOL_PROVIDER = "ollama-cloud"
+ALL_ACCOUNTS = "all"
+
+
+def _parse_epoch(value: Any) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) / 1000.0 if value > 1e12 else float(value)
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _iso(epoch: Optional[float]) -> Optional[str]:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat() if epoch is not None else None
+
+
+def list_pool_accounts() -> Optional[list[dict[str, Any]]]:
+    """Ollama Cloud keys in this profile's Hermes credential pool, in rotation order.
+
+    Read through Hermes's own pool API (``agent.credential_pool.load_pool``, the
+    same route ``hermes auth list`` uses); the plugin never opens ``auth.json``.
+    ``active`` is the row Hermes would serve next (``pool.peek()``, the arrow in
+    ``hermes auth list``). Returns ``None`` when the pool API is unavailable or
+    the pool is empty, so the caller falls back to the single ``OLLAMA_API_KEY``.
+    Each row carries the key under ``_key``; it is stripped before anything
+    leaves this module.
+    """
+    try:
+        from agent.credential_pool import load_pool
+    except Exception:
+        return None
+    try:
+        pool = load_pool(POOL_PROVIDER)
+        entries = list(pool.entries())
+    except Exception:
+        _log.debug("ollama-cloud-usage: credential pool unavailable", exc_info=True)
+        return None
+    if not entries:
+        return None
+    try:
+        current = pool.peek()
+        current_id = getattr(current, "id", None)
+    except Exception:
+        current_id = None
+    try:
+        from agent.credential_pool import _exhausted_until as pool_exhausted_until
+    except Exception:
+        pool_exhausted_until = None
+
+    now = time.time()
+    accounts: list[dict[str, Any]] = []
+    ordered = sorted(entries, key=lambda e: int(getattr(e, "priority", 0) or 0))
+    for idx, entry in enumerate(ordered, start=1):
+        try:
+            key = str(entry.runtime_api_key or "").strip()
+        except Exception:
+            key = str(getattr(entry, "access_token", "") or "").strip()
+        status = str(getattr(entry, "last_status", None) or "ok")
+        until: Optional[float] = None
+        if status == "exhausted":
+            try:
+                until = pool_exhausted_until(entry) if pool_exhausted_until else None
+            except Exception:
+                until = None
+            if until is None:
+                until = _parse_epoch(getattr(entry, "last_error_reset_at", None))
+            if until is not None and until <= now:
+                status, until = "ok", None
+        accounts.append(
+            {
+                "id": str(getattr(entry, "id", idx)),
+                "label": str(getattr(entry, "label", "") or f"#{idx}"),
+                "index": idx,
+                "active": current_id is not None and getattr(entry, "id", None) == current_id,
+                "pool_status": status,
+                "pool_status_until": _iso(until),
+                "_key": key,
+            }
+        )
+    return accounts
+
+
+def _resolve_accounts() -> tuple[list[dict[str, Any]], str]:
+    pooled = list_pool_accounts()
+    if pooled:
+        return pooled, "hermes credential pool"
     api_key, key_source = resolve_api_key()
     if not api_key:
-        return {
-            "configured": False,
-            "key_source": key_source,
-            "error": {
-                "code": "not_configured",
-                "message": "OLLAMA_API_KEY is not set for this profile. Set it with `hermes plugins config ollama-cloud-usage`.",
-            },
+        return [], key_source
+    return [
+        {
+            "id": "env",
+            "label": "OLLAMA_API_KEY",
+            "index": 1,
+            "active": True,
+            "pool_status": "ok",
+            "pool_status_until": None,
+            "_key": api_key,
         }
+    ], key_source
 
+
+def _public_account(acc: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in acc.items() if not k.startswith("_")}
+
+
+def _fetch_account_balance(
+    acc: dict[str, Any], *, force: bool, cdir: Path, http_json: Callable[[str, str, str], dict[str, Any]]
+) -> None:
+    """Fill ``balance``/``error``/``fetched_at``/``cached`` on one account row in place."""
+    api_key = acc["_key"]
+    acc.update({"balance": None, "error": None, "fetched_at": None, "cached": None})
+    if not api_key:
+        acc["error"] = {"code": "not_configured", "message": "This pool entry has no API key."}
+        return
     fp = _key_fingerprint(api_key)
-    cdir = _cache_dir(hermes_home)
-
-    bal_raw, bal_ts, bal_cached = _cached_fetch(
-        cache_key=f"balance:{fp}",
-        cache_file=cdir / f"balance_{fp}.json",
-        ttl=BALANCE_TTL_SECONDS,
-        force=force,
-        fetcher=lambda: http_json("GET", "/api/balance", api_key),
-    )
+    try:
+        bal_raw, bal_ts, bal_cached = _cached_fetch(
+            cache_key=f"balance:{fp}",
+            cache_file=cdir / f"balance_{fp}.json",
+            ttl=BALANCE_TTL_SECONDS,
+            force=force,
+            fetcher=lambda: http_json("GET", "/api/balance", api_key),
+        )
+    except OllamaCloudError as exc:
+        acc["error"] = {"code": exc.code, "message": exc.message, "status_code": exc.status_code,
+                        "retry_after": exc.retry_after}
+        return
 
     me_raw: Optional[dict[str, Any]] = None
     try:
@@ -469,49 +576,341 @@ def fetch_summary(
     except OllamaCloudError as exc:
         _log.debug("ollama-cloud-usage: /api/me optional lookup skipped (%s)", exc.code)
 
-    return {
+    acc["balance"] = normalize_balance(bal_raw, me_raw)
+    acc["fetched_at"] = datetime.fromtimestamp(bal_ts, tz=timezone.utc).isoformat()
+    acc["cached"] = bal_cached
+
+
+def _pick_account(accounts: list[dict[str, Any]], wanted: Optional[str]) -> dict[str, Any]:
+    if wanted and wanted != ALL_ACCOUNTS:
+        for acc in accounts:
+            if acc["id"] == wanted:
+                return acc
+    for acc in accounts:
+        if acc["active"] and acc.get("balance") is not None:
+            return acc
+    for acc in accounts:
+        if acc.get("balance") is not None:
+            return acc
+    return next((a for a in accounts if a["active"]), accounts[0])
+
+
+def _summary(
+    *, force: bool, account: Optional[str], hermes_home: Optional[Path],
+    http_json: Callable[[str, str, str], dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    accounts, key_source = _resolve_accounts()
+    if not accounts:
+        return {
+            "configured": False,
+            "key_source": key_source,
+            "error": {
+                "code": "not_configured",
+                "message": "OLLAMA_API_KEY is not set for this profile. Set it with `hermes plugins config ollama-cloud-usage` or add keys with `hermes auth add ollama-cloud`.",
+            },
+        }, []
+
+    cdir = _cache_dir(hermes_home)
+    for acc in accounts:
+        _fetch_account_balance(acc, force=force, cdir=cdir, http_json=http_json)
+
+    selected = _pick_account(accounts, account)
+    if selected.get("balance") is None:
+        err = selected["error"] or {}
+        if len(accounts) == 1 or all(a.get("balance") is None for a in accounts):
+            raise OllamaCloudError(
+                err.get("code", "upstream_error"),
+                err.get("message", "Ollama Cloud balance unavailable."),
+                status_code=int(err.get("status_code") or 502),
+                retry_after=err.get("retry_after"),
+            )
+
+    usable = [a for a in accounts if a.get("balance") is not None and a["pool_status"] == "ok"]
+    payload = {
         "configured": True,
         "key_source": key_source,
-        "cached": bal_cached,
-        "fetched_at": datetime.fromtimestamp(bal_ts, tz=timezone.utc).isoformat(),
-        "balance": normalize_balance(bal_raw, me_raw),
+        "cached": selected.get("cached"),
+        "fetched_at": selected.get("fetched_at"),
+        "balance": selected.get("balance"),
+        "account_id": selected["id"],
+        "accounts": [_public_account(a) for a in accounts],
+        "accounts_usable": len(usable),
     }
+    return payload, accounts
+
+
+def fetch_summary(
+    *,
+    force: bool = False,
+    account: Optional[str] = None,
+    hermes_home: Optional[Path] = None,
+    http_json: Callable[[str, str, str], dict[str, Any]] = default_http_json,
+) -> dict[str, Any]:
+    """Balance of every Ollama Cloud key Hermes rotates through.
+
+    ``balance`` (kept for the status bar) is the requested ``account``, else the
+    key Hermes is using now; ``accounts`` lists every key with its own balance
+    and pool status, never the key itself.
+    """
+    payload, _ = _summary(force=force, account=account, hermes_home=hermes_home, http_json=http_json)
+    return payload
+
+
+def _sum_usage_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {"request_count": 0, "usage_usd": 0.0, "input_tokens": 0,
+                           "cached_input_tokens": 0, "output_tokens": 0}
+    for r in rows:
+        for k in out:
+            out[k] += float(r.get(k) or 0) if k == "usage_usd" else int(r.get(k) or 0)
+    return out
+
+
+def merge_usage_raw(raws: list[dict[str, Any]], range_name: str) -> dict[str, Any]:
+    """Add several accounts' ``/api/usage`` payloads into one, per model and per time bucket."""
+    totals_list = [r.get("totals") if isinstance(r.get("totals"), dict) else {} for r in raws]
+    by_model: dict[str, list[dict[str, Any]]] = {}
+    remainders: list[dict[str, Any]] = []
+    for t in totals_list:
+        for g in t.get("groups") or []:
+            if isinstance(g, dict):
+                by_model.setdefault(str(g.get("model") or "unknown"), []).append(g)
+        if isinstance(t.get("remainder"), dict):
+            remainders.append(t["remainder"])
+    by_bucket: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for r in raws:
+        for b in r.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            ts = str(b.get("from") or b.get("until") or b.get("timestamp") or b.get("time") or b.get("start"))
+            if ts not in by_bucket:
+                order.append(ts)
+            by_bucket.setdefault(ts, []).append(b)
+    totals = _sum_usage_rows(totals_list)
+    totals["groups"] = [dict(_sum_usage_rows(rows), model=m) for m, rows in by_model.items()]
+    if remainders:
+        totals["remainder"] = _sum_usage_rows(remainders)
+    first = raws[0] if raws else {}
+    return {
+        "range": first.get("range") or range_name,
+        "granularity": first.get("granularity"),
+        "from": first.get("from"),
+        "until": first.get("until"),
+        "totals": totals,
+        "buckets": [dict(_sum_usage_rows(by_bucket[ts]), **{"from": ts}) for ts in sorted(order)],
+    }
+
+
+# USD per million tokens (input, cached input, output), used only when Hermes's own
+# models.dev catalog has no price. Ollama's list prices as of 2026-12-21 (off-peak where split).
+FALLBACK_PRICES: dict[str, tuple[float, float, float]] = {
+    "deepseek-v4.1-flash": (0.15, 0.003, 0.60),
+    "ergo": (1.10, 0.033, 3.30),
+    "gemma4:31b": (0.14, 0.05, 0.40),
+    "glm-5.3-flash": (0.15, 0.03, 0.50),
+    "kimi-k3": (3.00, 0.30, 15.00),
+    "kimi-k3.1-pro": (2.00, 0.20, 10.00),
+}
+
+
+def _load_prices(home: Path) -> dict[str, tuple[float, float, float]]:
+    prices = dict(FALLBACK_PRICES)
+    try:
+        catalog = json.loads((home / "models_dev_cache.json").read_text(encoding="utf-8"))
+        catalog = catalog.get("data", catalog)
+        for name, model in catalog["ollama-cloud"]["models"].items():
+            cost = model.get("cost") or {}
+            if cost.get("input") is None or cost.get("output") is None:
+                continue
+            fresh = float(cost["input"])
+            cached = cost.get("cache_read")
+            prices[name] = (fresh, fresh if cached is None else float(cached), float(cost["output"]))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        _log.debug("ollama-cloud-usage: models.dev prices unavailable, using the bundled list")
+    return prices
+
+
+def _model_name(name: Any) -> str:
+    """The name Ollama reports: no ``ollama-cloud/`` prefix, no ``cloud`` tag."""
+    out = str(name or "unknown").strip()
+    out = out.removeprefix("ollama-cloud/")
+    return out.removesuffix(":cloud").removesuffix("-cloud")
+
+
+def _price_for(model: str, prices: dict[str, tuple[float, float, float]]) -> Optional[tuple[float, float, float]]:
+    return prices.get(model) or prices.get(model.split(":", 1)[0])
+
+
+def read_hermes_usage(home: Path, since: float) -> Optional[list[dict[str, Any]]]:
+    """Ollama Cloud token counts Hermes recorded since *since*, one row per session and model.
+
+    Reads this profile's ``state.db`` read-only. ``None`` when it cannot be read.
+    Hermes stores fresh and cached input apart; they are added here, as Ollama does.
+    """
+    db = home / "state.db"
+    if not db.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = conn.execute(
+                """SELECT model, api_call_count, input_tokens, cache_read_tokens, cache_write_tokens,
+                          output_tokens, last_seen
+                     FROM session_model_usage
+                    WHERE last_seen >= ?
+                      AND (billing_provider = 'ollama-cloud' OR billing_base_url LIKE 'https://ollama.com%')""",
+                (since,),
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        _log.debug("ollama-cloud-usage: Hermes usage unavailable", exc_info=True)
+        return None
+    prices = _load_prices(home)
+    out = []
+    for model, calls, fresh, cached, written, output, last_seen in rows:
+        name = _model_name(model)
+        fresh_in = int(fresh or 0) + int(written or 0)
+        cached_in, out_tok = int(cached or 0), int(output or 0)
+        price = _price_for(name, prices)
+        usd = None
+        if price is not None:
+            usd = (fresh_in * price[0] + cached_in * price[1] + out_tok * price[2]) / 1_000_000
+        out.append({"model": name, "calls": int(calls or 0), "input_tokens": fresh_in + cached_in,
+                    "cached_input_tokens": cached_in, "output_tokens": out_tok, "usage_usd": usd,
+                    "last_seen": float(last_seen)})
+    return out
+
+
+_METERED = ("usage_usd", "input_tokens", "cached_input_tokens", "output_tokens")
+
+
+def _pct(part: float, whole: float) -> float:
+    return round(part / whole * 100.0, 1) if whole else 0.0
+
+
+def apply_hermes_metering(usage: dict[str, Any], rows: Optional[list[dict[str, Any]]]) -> None:
+    """Fill the spend and tokens Ollama withholds for legacy plans from Hermes's own records.
+
+    Request counts stay Ollama's. With ``rows=None`` the metered fields become ``None``
+    (unknown), so the UI never shows an unknown amount as zero.
+    """
+    totals, models, buckets = usage["totals"], usage["models"], usage["buckets"]
+    remainder = [usage["remainder"]] if usage["remainder"] else []
+    if rows is None:
+        for row in [totals, *models, *remainder, *buckets]:
+            row.update(dict.fromkeys(_METERED))
+        for row in [*models, *remainder]:
+            row.update(share_pct=None, cache_hit_pct=None)
+        totals.update(total_tokens=None, cache_hit_pct=None)
+        usage["metering"] = {"source": "none"}
+        return
+
+    def add(target: dict[str, Any], row: dict[str, Any]) -> None:
+        for key in _METERED:
+            if row[key] is not None:
+                target[key] = (target[key] or 0) + row[key]
+
+    for target in [totals, *buckets]:
+        target.update(dict.fromkeys(_METERED, 0))
+    for target in [*models, *remainder]:
+        target.update(dict.fromkeys(_METERED))
+    by_model = {_model_name(m["model"]): m for m in models}
+    starts = [_parse_epoch(b["timestamp"]) for b in buckets]
+    unpriced: set[str] = set()
+    for row in rows:
+        add(totals, row)
+        target = by_model.get(row["model"])
+        if target is None:  # outside Ollama's top 10: requests are already in "Other models"
+            target = {"model": row["model"], "request_count": None, **dict.fromkeys(_METERED)}
+            by_model[row["model"]] = target
+            models.append(target)
+        add(target, row)
+        if row["usage_usd"] is None:
+            unpriced.add(row["model"])
+        hit = [i for i, start in enumerate(starts) if start is not None and start <= row["last_seen"]]
+        if hit:
+            add(buckets[hit[-1]], row)
+    for m in [*models, *remainder]:
+        known = m["input_tokens"] is not None
+        m["share_pct"] = _pct(m["usage_usd"], totals["usage_usd"]) if m["usage_usd"] is not None else None
+        m["cache_hit_pct"] = _pct(m["cached_input_tokens"], m["input_tokens"]) if known else None
+    models.sort(key=lambda m: (m["usage_usd"] or 0, m["request_count"] or 0), reverse=True)
+    totals["total_tokens"] = totals["input_tokens"] + totals["output_tokens"]
+    totals["cache_hit_pct"] = _pct(totals["cached_input_tokens"], totals["input_tokens"])
+    usage["metering"] = {"source": "hermes", "hermes_requests": sum(r["calls"] for r in rows),
+                         "unpriced": sorted(unpriced)}
 
 
 def fetch_overview(
     *,
     range_name: str = "30d",
     force: bool = False,
+    account: Optional[str] = None,
     hermes_home: Optional[Path] = None,
     http_json: Callable[[str, str, str], dict[str, Any]] = default_http_json,
 ) -> dict[str, Any]:
-    """Fetch full dashboard payload: balance + usage timeseries & model breakdown."""
+    """Full dashboard payload: balances + usage of one account, or of all (``account="all"``)."""
     if range_name not in VALID_RANGES:
         range_name = "30d"
 
-    summary = fetch_summary(force=force, hermes_home=hermes_home, http_json=http_json)
+    summary, accounts = _summary(force=force, account=account, hermes_home=hermes_home, http_json=http_json)
     if not summary.get("configured"):
         return summary
 
-    api_key, _ = resolve_api_key()
-    assert api_key is not None
-    fp = _key_fingerprint(api_key)
     cdir = _cache_dir(hermes_home)
     qs = urllib.parse.urlencode({"range": range_name, "group_by": "model"})
+    if account == ALL_ACCOUNTS and len(accounts) > 1:
+        targets = [a for a in accounts if a["_key"] and a.get("error") is None]
+    else:
+        targets = [a for a in accounts if a["id"] == summary["account_id"]]
 
-    usage_raw, usage_ts, usage_cached = _cached_fetch(
-        cache_key=f"usage:{range_name}:{fp}",
-        cache_file=cdir / f"usage_{range_name}_{fp}.json",
-        ttl=USAGE_TTL_SECONDS,
-        force=force,
-        fetcher=lambda: http_json("GET", f"/api/usage?{qs}", api_key),
-    )
+    raws: list[dict[str, Any]] = []
+    newest_ts = 0.0
+    all_cached = True
+    skipped: list[str] = []
+    for acc in targets:
+        api_key = acc["_key"]
+        fp = _key_fingerprint(api_key)
+        try:
+            usage_raw, usage_ts, usage_cached = _cached_fetch(
+                cache_key=f"usage:{range_name}:{fp}",
+                cache_file=cdir / f"usage_{range_name}_{fp}.json",
+                ttl=USAGE_TTL_SECONDS,
+                force=force,
+                fetcher=lambda api_key=api_key: http_json("GET", f"/api/usage?{qs}", api_key),
+            )
+        except OllamaCloudError:
+            if len(targets) == 1:
+                raise
+            skipped.append(acc["label"])
+            continue
+        raws.append(usage_raw)
+        newest_ts = max(newest_ts, usage_ts)
+        all_cached = all_cached and usage_cached
 
-    summary["usage"] = normalize_usage(usage_raw, range_name)
-    summary["usage_cached"] = usage_cached
-    summary["usage_fetched_at"] = datetime.fromtimestamp(usage_ts, tz=timezone.utc).isoformat()
+    if not raws:
+        raise OllamaCloudError("upstream_error", "Ollama Cloud usage unavailable for every account.")
+    raw = raws[0] if len(raws) == 1 and account != ALL_ACCOUNTS else merge_usage_raw(raws, range_name)
+
+    usage = normalize_usage(raw, range_name)
+    usage["metering"] = {"source": "ollama"}
+    # Ollama reports only request counts for session/weekly plans, never tokens or USD.
+    legacy = any(a["balance"]["included"]["kind"] == "legacy" for a in targets if a.get("balance"))
+    if legacy and not (usage["totals"]["total_tokens"] and len(targets) == 1):
+        # Hermes does not record which pooled key served a call: its numbers fit all accounts only.
+        rows = None
+        if len(accounts) == 1 or account == ALL_ACCOUNTS:
+            days = {"24h": 1, "7d": 7, "30d": 30}[range_name]
+            since = _parse_epoch(usage["from"]) or time.time() - days * 86400
+            rows = read_hermes_usage(hermes_home or _hermes_home(), since)
+        apply_hermes_metering(usage, rows)
+    summary["usage"] = usage
+    summary["usage_account"] = ALL_ACCOUNTS if account == ALL_ACCOUNTS and len(accounts) > 1 else summary["account_id"]
+    summary["usage_skipped"] = skipped
+    summary["usage_cached"] = all_cached
+    summary["usage_fetched_at"] = datetime.fromtimestamp(newest_ts, tz=timezone.utc).isoformat()
     return summary
-
 
 def clear_memory_cache() -> None:
     """Clear in-process caches (used by tests and plugin reloads)."""

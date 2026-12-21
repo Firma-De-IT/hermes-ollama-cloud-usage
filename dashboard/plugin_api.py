@@ -6,8 +6,8 @@ through Hermes's credential routes (catalog rule 11) and never reaches the
 renderer.
 
 Routes:
-    GET /summary?force=false            Lightweight balance + plan payload for status bar
-    GET /overview?range=30d&force=false Full balance + usage buckets + per-model breakdown
+    GET /summary?force=false&account=            Balances of every pooled key + the active one
+    GET /overview?range=30d&force=false&account= Usage of one key (id) or of all keys (account=all)
 """
 
 from __future__ import annotations
@@ -51,12 +51,15 @@ def _client():
 
 
 @router.get("/summary")
-async def get_summary(force: bool = Query(default=False)):
+async def get_summary(
+    force: bool = Query(default=False),
+    account: str | None = Query(default=None, max_length=64, pattern="^[A-Za-z0-9_-]+$"),
+):
     client = _client()
 
     def _run():
         try:
-            return client.fetch_summary(force=force)
+            return client.fetch_summary(force=force, account=account)
         except client.OllamaCloudError as exc:
             headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
             raise HTTPException(
@@ -75,12 +78,13 @@ async def get_summary(force: bool = Query(default=False)):
 async def get_overview(
     range: str = Query(default="30d", pattern="^(24h|7d|30d)$"),
     force: bool = Query(default=False),
+    account: str | None = Query(default=None, max_length=64, pattern="^[A-Za-z0-9_-]+$"),
 ):
     client = _client()
 
     def _run():
         try:
-            return client.fetch_overview(range_name=range, force=force)
+            return client.fetch_overview(range_name=range, force=force, account=account)
         except client.OllamaCloudError as exc:
             headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
             raise HTTPException(
