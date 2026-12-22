@@ -14,18 +14,17 @@ A Hermes Desktop plugin that displays live Ollama Cloud usage:
 
 ## Install
 
-This is a private modified copy of
+This is a modified copy of
 [atomicsapien/hermes-ollama-cloud-usage](https://github.com/atomicsapien/hermes-ollama-cloud-usage)
 (MIT). It adds every account in the `ollama-cloud` credential pool, and spend and
 tokens on session/weekly plans. The catalog version does not have these.
 
-1. Give the machine read access to this repository only.
-2. Install from this repository, not from the catalog:
+1. Install from this repository, not from the catalog:
    ```bash
-   hermes plugins install <Git URL of this repository> --enable
+   hermes plugins install https://github.com/Firma-De-IT/hermes-ollama-cloud-usage.git --enable
    ```
-3. Restart the Hermes dashboard.
-4. When Hermes Desktop connects to a remote Hermes, copy `desktop/plugin.js` to
+2. Restart the Hermes dashboard.
+3. When Hermes Desktop connects to a remote Hermes, copy `desktop/plugin.js` to
    `desktop-plugins/ollama-cloud-usage/plugin.js` in the Hermes folder of the
    computer Desktop runs on (`%LOCALAPPDATA%\hermes` on Windows), then restart it.
 
